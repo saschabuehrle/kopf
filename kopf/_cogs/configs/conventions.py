@@ -38,7 +38,7 @@ import urllib.parse
 import uuid
 import warnings
 from collections.abc import Collection, Iterable
-from typing import Any, Iterator
+from typing import Any, Iterator, Protocol
 
 from kopf._cogs.structs import bodies, patches
 
@@ -347,3 +347,85 @@ class FileNamingConvention:
             raise
         else:
             temp.rename(path)  # atomic overwrite
+
+
+# Sqlite3 is sometimes broken, so we import only on demand, so we cannot use it in annotations.
+# Add more methods as needed. Only actually methods are listed here.
+class sqlite3_Cursor(Protocol):
+    def fetchone(self) -> list[Any]: ...
+
+
+class SQLiteConvention:
+    """
+    A mixin for SQLite-based storages with optimistic table creation.
+
+    Operations are tried first; if the table does not exist, it is created
+    and the operation is retried. This avoids upfront schema management
+    and lets both storage types share the same database file when pointed
+    to the same path.
+    """
+
+    _create_sql: str  # to be defined by subclasses
+
+    def __init__(
+            self,
+            *args: Any,
+            path: str | pathlib.Path,
+            **kwargs: Any,
+    ) -> None:
+        import sqlite3  # sometimes broken, so import only on demand
+        super().__init__(*args, **kwargs)
+        self._path = pathlib.Path(path)
+        self._conn: sqlite3.Connection | None = None
+
+    async def __aenter__(self) -> None:
+        import sqlite3  # sometimes broken, so import only on demand
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self._path))
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    @staticmethod
+    def _extract_keys(body: bodies.Body) -> tuple[str, str, str]:
+        # Primary keys cannot store nulls, so we use empty strings as markers.
+        # K8s does not allow empty names/uids, so we are safe from collisions.
+        namespace = body.get('metadata', {}).get('namespace', '')
+        name = body.get('metadata', {}).get('name', '')
+        uid = body.get('metadata', {}).get('uid', '')
+        return namespace, name, uid
+
+    def _execute(
+            self,
+            sql: str,
+            params: tuple[Any, ...] = (),
+    ) -> sqlite3_Cursor:
+        """Execute SQL, creating the table optimistically if absent."""
+        import sqlite3  # sometimes broken, so import only on demand
+
+        assert self._conn is not None
+        try:
+            return self._conn.execute(sql, params)
+        except sqlite3.OperationalError as e:
+            if 'no such table' not in str(e):
+                raise
+            self._conn.execute(self._create_sql)
+            return self._conn.execute(sql, params)
+
+    def _try_execute(
+            self,
+            sql: str,
+            params: tuple[Any, ...] = (),
+    ) -> sqlite3_Cursor | None:
+        """Execute SQL, returning None if the table does not exist."""
+        import sqlite3  # sometimes broken, so import only on demand
+
+        assert self._conn is not None
+        try:
+            return self._conn.execute(sql, params)
+        except sqlite3.OperationalError as e:
+            if 'no such table' not in str(e):
+                raise
+            return None
